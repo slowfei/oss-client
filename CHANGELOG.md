@@ -9,6 +9,23 @@ Versioning](https://semver.org/spec/v2.0.0.html) independently. See
 
 ## [Unreleased]
 
+### Added
+
+- **`pkg/uos`** — additive `MultipartPartSigner` interface and
+  `SignUploadPartRequest` type for issuing presigned HTTP `PUT` URLs for
+  individual multipart upload parts, without changing `Client`, `Signer`,
+  `MultipartService`, or the frozen `Code` / `Capability` / `DirectGrantMode`
+  sets (root module remains stdlib-only with an empty `go.sum`).
+- **`pkg/uos/s3common`** — `MaxPartNumber`, `ValidateSignUploadPart`, and
+  `BuildUploadPartHeaders` helpers with static, secret-free validation errors.
+- **S3-family providers (`aws`, `minio`, `alibaba`, `tencent`, `huawei`)** —
+  implement `MultipartPartSigner.SignUploadPart` with `uploadId` / `partNumber`
+  signing, optional header support, and unit tests. Non-S3 drivers (`gcs`,
+  `azure`, `qiniu`, `upyun`) and `volcengine` intentionally do not implement
+  `MultipartPartSigner`.
+- **`docs/provider_matrix.md`** — document `MultipartPartSigner` support,
+  header-signing semantics, and per-provider non-final minimum part sizes.
+
 ## [v0.2.3]
 
 ## [v0.2.2]
