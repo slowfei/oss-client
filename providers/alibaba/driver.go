@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -818,6 +819,55 @@ func (s signerService) SignURL(ctx context.Context, req uos.SignURLRequest) (*uo
 	}, nil
 }
 
+// SignUploadPart 返回单个分片上传（UploadPart）的 HTTP PUT 预签名 URL。
+// 底层直接调用 v2 SDK 的 Client.Presign(&oss.UploadPartRequest{...})，
+// 自动将 uploadId 与 partNumber 签入请求（兼容 SignatureVersionV1 / V4）。
+func (s signerService) SignUploadPart(ctx context.Context, req uos.SignUploadPartRequest) (*uos.SignedURL, error) {
+	const op = "SignUploadPart"
+	bucket, err := s3common.ValidateSignUploadPart(s.d.Provider(), s.defaultBucket, req)
+	if err != nil {
+		return nil, err
+	}
+	v2req := &oss.UploadPartRequest{
+		Bucket:     oss.Ptr(bucket),
+		Key:        oss.Ptr(req.Key),
+		UploadId:   oss.Ptr(req.UploadID),
+		PartNumber: int32(req.PartNumber),
+	}
+	headers := s3common.BuildUploadPartHeaders(req)
+	if cl := headers.Get("Content-Length"); cl != "" {
+		n, perr := strconv.ParseInt(cl, 10, 64)
+		if perr != nil || n < 0 {
+			return nil, &uos.Error{
+				Code: uos.ErrInvalidArgument, Provider: s.d.Provider(),
+				Operation: op, Bucket: bucket, Key: req.Key,
+				Message: "contentLength must be a non-negative integer",
+			}
+		}
+		if n > 0 {
+			v2req.ContentLength = oss.Ptr(n)
+		}
+		headers.Del("Content-Length")
+	}
+	if md5Val := headers.Get("Content-MD5"); md5Val != "" {
+		v2req.ContentMD5 = oss.Ptr(md5Val)
+		headers.Del("Content-MD5")
+	}
+	if len(headers) > 0 {
+		v2req.RequestCommon.Headers = httpHeaderToMap(headers)
+	}
+	result, err := s.d.client.Presign(ctx, v2req, oss.PresignExpires(req.ExpiresIn))
+	if err != nil {
+		return nil, mapError(s.d.Provider(), op, bucket, req.Key, err)
+	}
+	return &uos.SignedURL{
+		URL:       result.URL,
+		Method:    http.MethodPut,
+		ExpiresAt: result.Expiration,
+		Headers:   signedHeadersToHTTP(result.SignedHeaders),
+	}, nil
+}
+
 // IssueDirectGrant 始终返回 ErrUnsupported / CapDirectGrant，
 // 因为 S3-family provider（包括 OSS）以 URL 形式（use SignURL with PUT）
 // 发放写入授权。参见 docs/provider_matrix.md footnote 5。
@@ -1072,9 +1122,10 @@ func signedHeadersToHTTP(m map[string]string) http.Header {
 // 编译时断言 driverImpl 满足完整的 uos.Client 接口。
 // pkg/uos.Client 的变更会在此处表现为构建失败，修复位置明确。
 var (
-	_ uos.Client           = (*driverImpl)(nil)
-	_ uos.BucketService    = bucketService{}
-	_ uos.ObjectService    = objectService{}
-	_ uos.MultipartService = multipartService{}
-	_ uos.Signer           = signerService{}
+	_ uos.Client              = (*driverImpl)(nil)
+	_ uos.BucketService       = bucketService{}
+	_ uos.ObjectService       = objectService{}
+	_ uos.MultipartService    = multipartService{}
+	_ uos.Signer              = signerService{}
+	_ uos.MultipartPartSigner = signerService{}
 )

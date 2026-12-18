@@ -42,6 +42,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/slowfei/oss-client/pkg/uos"
@@ -191,6 +192,83 @@ func LowerMetadataKeys(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
 		out[strings.ToLower(k)] = v
+	}
+	return out
+}
+
+// MaxPartNumber is the maximum 1-based part number accepted by S3-family
+// multipart upload APIs (AWS S3, MinIO, Alibaba OSS, Tencent COS, Huawei OBS).
+const MaxPartNumber = 10000
+
+// ValidateSignUploadPart validates a SignUploadPartRequest against S3-family
+// preconditions and returns the resolved bucket name (falling back to
+// defaultBucket when req.Bucket is empty). Returned errors are always
+// *uos.Error{Code: uos.ErrInvalidArgument} with static, secret-free messages.
+func ValidateSignUploadPart(provider uos.Provider, defaultBucket string, req uos.SignUploadPartRequest) (string, error) {
+	const op = "SignUploadPart"
+	bucket := req.Bucket
+	if bucket == "" {
+		bucket = defaultBucket
+	}
+	invalid := func(msg string) error {
+		return &uos.Error{
+			Code:      uos.ErrInvalidArgument,
+			Provider:  provider,
+			Operation: op,
+			Bucket:    bucket,
+			Key:       req.Key,
+			Message:   msg,
+		}
+	}
+	if bucket == "" {
+		return "", invalid("bucket is required")
+	}
+	if req.Key == "" {
+		return "", invalid("key is required")
+	}
+	if req.UploadID == "" {
+		return "", invalid("uploadId is required")
+	}
+	if req.PartNumber < 1 || req.PartNumber > MaxPartNumber {
+		return "", invalid("partNumber must be between 1 and 10000")
+	}
+	if req.ExpiresIn <= 0 {
+		return "", invalid("expiresIn must be > 0")
+	}
+	if req.ContentLength < 0 {
+		return "", invalid("contentLength must be >= 0")
+	}
+	return bucket, nil
+}
+
+// BuildUploadPartHeaders returns a cloned http.Header merging req.Headers with
+// the explicit ContentType, ContentLength (> 0), and ContentMD5 fields on req.
+// Explicit fields take precedence over duplicate keys in req.Headers. Returns
+// nil when no headers are present.
+func BuildUploadPartHeaders(req uos.SignUploadPartRequest) http.Header {
+	if len(req.Headers) == 0 && req.ContentType == "" && req.ContentLength <= 0 && req.ContentMD5 == "" {
+		return nil
+	}
+	out := make(http.Header, len(req.Headers)+3)
+	for k, vs := range req.Headers {
+		if len(vs) == 0 {
+			continue
+		}
+		cp := make([]string, len(vs))
+		copy(cp, vs)
+		out[http.CanonicalHeaderKey(k)] = cp
+	}
+	if req.ContentType != "" {
+		out.Set("Content-Type", req.ContentType)
+	}
+	if req.ContentLength > 0 {
+		out.Set("Content-Length", strconv.FormatInt(req.ContentLength, 10))
+	}
+	if req.ContentMD5 != "" {
+		out.Set("Content-MD5", req.ContentMD5)
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

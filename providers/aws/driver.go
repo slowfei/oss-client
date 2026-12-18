@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -773,6 +775,86 @@ func (s *signer) SignURL(ctx context.Context, req uos.SignURLRequest) (*uos.Sign
 	}
 }
 
+// SignUploadPart issues a presigned HTTP PUT URL for uploading a single part
+// of an in-flight multipart upload via S3 PresignUploadPart (SigV4).
+//
+// Bucket falls back to the bucket bound to Client.Signer(bucket) when
+// req.Bucket is empty. ContentLength and ContentMD5 map directly onto
+// s3.UploadPartInput; ContentType and any additional req.Headers are injected
+// before SigV4 signing via a Finalize middleware so they participate in
+// X-Amz-SignedHeaders. Callers MUST send every returned header on the PUT.
+func (s *signer) SignUploadPart(ctx context.Context, req uos.SignUploadPartRequest) (*uos.SignedURL, error) {
+	const op = "SignUploadPart"
+	bucket, err := s3common.ValidateSignUploadPart(providerID, s.bucket, req)
+	if err != nil {
+		return nil, err
+	}
+	in := &s3.UploadPartInput{
+		Bucket:     ptrIfNotEmpty(bucket),
+		Key:        ptrIfNotEmpty(req.Key),
+		UploadId:   ptrIfNotEmpty(req.UploadID),
+		PartNumber: awsv2.Int32(int32(req.PartNumber)),
+	}
+	headers := s3common.BuildUploadPartHeaders(req)
+	if cl := headers.Get("Content-Length"); cl != "" {
+		n, perr := strconv.ParseInt(cl, 10, 64)
+		if perr != nil || n < 0 {
+			return nil, &uos.Error{
+				Code: uos.ErrInvalidArgument, Provider: providerID,
+				Operation: op, Bucket: bucket, Key: req.Key,
+				Message: "contentLength must be a non-negative integer",
+			}
+		}
+		if n > 0 {
+			in.ContentLength = awsv2.Int64(n)
+		}
+		headers.Del("Content-Length")
+	}
+	if md5Val := headers.Get("Content-MD5"); md5Val != "" {
+		in.ContentMD5 = awsv2.String(md5Val)
+		headers.Del("Content-MD5")
+	}
+	opts := []func(*s3.PresignOptions){
+		func(o *s3.PresignOptions) { o.Expires = req.ExpiresIn },
+	}
+	if len(headers) > 0 {
+		opts = append(opts, s3.WithPresignClientFromClientOptions(func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(staticHeadersMiddleware{headers: headers}, middleware.Before)
+			})
+		}))
+	}
+	out, err := s.d.presigner.PresignUploadPart(ctx, in, opts...)
+	if err != nil {
+		return nil, mapError("PresignUploadPart", bucket, req.Key, err)
+	}
+	return &uos.SignedURL{
+		URL:       out.URL,
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(req.ExpiresIn).UTC(),
+		Headers:   out.SignedHeader.Clone(),
+	}, nil
+}
+
+// staticHeadersMiddleware attaches caller-supplied headers before SigV4
+// signing in the Finalize step (after RemoveContentTypeHeader runs in Build).
+type staticHeadersMiddleware struct {
+	headers http.Header
+}
+
+func (staticHeadersMiddleware) ID() string { return "uos/aws/StaticPresignHeaders" }
+
+func (m staticHeadersMiddleware) HandleFinalize(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+	if req, ok := in.Request.(*smithyhttp.Request); ok && req != nil {
+		for k, vs := range m.headers {
+			if len(vs) > 0 {
+				req.Header.Set(k, strings.Join(vs, ","))
+			}
+		}
+	}
+	return next.HandleFinalize(ctx, in)
+}
+
 // IssueDirectGrant returns ErrUnsupported with Capability=CapDirectGrant.
 // AWS S3 issues write authorisation as presigned URL (CapSignedURLWrite);
 // it has no non-URL grant model. See provider_matrix.md footnote 5.
@@ -973,11 +1055,12 @@ func deleteFailureCode(s string) uos.Code {
 // Compile-time guarantees that driverImpl implements the four uos
 // service interfaces.
 var (
-	_ uos.Client           = (*driverImpl)(nil)
-	_ uos.BucketService    = (*bucketService)(nil)
-	_ uos.ObjectService    = (*objectService)(nil)
-	_ uos.MultipartService = (*multipartService)(nil)
-	_ uos.Signer           = (*signer)(nil)
-	_                      = io.EOF
-	_                      = awsv2.AnonymousCredentials{}
+	_ uos.Client              = (*driverImpl)(nil)
+	_ uos.BucketService       = (*bucketService)(nil)
+	_ uos.ObjectService       = (*objectService)(nil)
+	_ uos.MultipartService    = (*multipartService)(nil)
+	_ uos.Signer              = (*signer)(nil)
+	_ uos.MultipartPartSigner = (*signer)(nil)
+	_                         = io.EOF
+	_                         = awsv2.AnonymousCredentials{}
 )

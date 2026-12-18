@@ -70,6 +70,25 @@ The 13 v1 capabilities (frozen — see `architecture_plan.md` §7.2). Cells refl
 13. **S3-family Versioning**: requires bucket-level versioning to be enabled; if disabled, `CapVersioning`-gated calls return `Code: ErrUnsupported, Capability: CapVersioning, Reason: "bucket versioning is not enabled"`. Detected at first call, not at construction.
 14. **S3-family ObjectACL**: subject to the bucket's Object Ownership setting. Buckets created with default settings since 2023 have ACLs disabled (`BucketOwnerEnforced`); per-object ACL operations return `Code: ErrUnsupported, Capability: CapObjectACL` in that mode. Buckets with `ObjectWriter`/`BucketOwnerPreferred` ownership accept ACL writes. The cell is `Conditional` for both AWS and MinIO.
 
+## Optional `MultipartPartSigner` (`SignUploadPart`) & part-size limits
+
+`uos.MultipartPartSigner` is an additive optional interface on the `uos.Signer` returned by `Client.Signer(bucket)`. It is **not** part of the frozen 13-capability set. Callers detect support via type assertion (`ps, ok := client.Signer(bucket).(uos.MultipartPartSigner)`). Non-S3 providers intentionally do not implement it.
+
+| Provider | `MultipartPartSigner` | Min non-final part size | Max part size | Max parts | Signed headers notes (`Content-Type` / `Content-Length` / `Content-MD5`) |
+| --- | --- | --- | --- | --- | --- |
+| aws | ✅ | 5 MiB (`5242880` B) | 5 GiB | 10,000 | All three signed via SigV4 when supplied; `Content-Type` and extra `Headers` injected via Finalize middleware before signing. |
+| minio | ✅ | 5 MiB (`5242880` B) | 5 GiB | 10,000 | All three signed via SigV4 (`PresignHeader`) when supplied. `ExpiresIn` must be `1s..7d`. |
+| alibaba | ✅ | 100 KiB (`102400` B) | 5 GiB | 10,000 | `Content-Type` and `Content-MD5` signed (V1 & V4). `Content-Length` is not signed in V1 and requires `AdditionalHeaders` in V4. |
+| tencent | ✅ | 1 MiB (`1048576` B) | 5 GiB | 10,000 | All three signed via COS HMAC `GetPresignedURL2` (`q-header-list`); `x-cos-security-token` auto-signed when STS `SessionToken` is present. |
+| huawei | ✅ | 100 KiB (`102400` B) | 5 GiB | 10,000 | `Content-Type` and `Content-MD5` signed in `v2`/`obs` and `v4`; `Content-Length` signed in `v4` only (not in `v2`/`obs` canonical string). |
+| volcengine | ❌ (not implemented) | — | — | — | Not yet implemented; type assertion returns `false`. |
+| gcs | ❌ | — | — | — | Uses resumable uploads rather than per-part S3 presigned PUT. |
+| azure | ❌ | — | — | — | Uses Block Blob SAS staging rather than per-part S3 presigned PUT. |
+| qiniu | ❌ | — | — | — | Uses RUv2 / Upload Token (`IssueDirectGrant`). |
+| upyun | ❌ | — | — | — | Uses FORM / operator-signed multipart. |
+
+> **Cross-provider note**: Using **5 MiB** (`5 * 1024 * 1024` B) as the default non-final part size satisfies all five supported S3-family providers. The final part may be smaller (down to 0 bytes). Note that `providers/alibaba` now uses `github.com/aliyun/alibabacloud-oss-go-sdk-v2`.
+
 ## Auth scheme matrix
 
 | Provider | Default `AuthScheme` | Alternate `AuthScheme`s | Notes |

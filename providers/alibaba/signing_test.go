@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss/signer"
 
 	"github.com/slowfei/oss-client/pkg/uos"
 	"github.com/slowfei/oss-client/pkg/uos/credential"
@@ -246,4 +247,157 @@ func TestErrorMap_VendorErrorCode(t *testing.T) {
 		}
 		_ = wrapped
 	})
+}
+
+func TestSignUploadPart_ShapeAndValidation(t *testing.T) {
+	t.Parallel()
+	const secret = "TestSecretAccessKeyABCDEFGHIJKLMNOPQRSTUV"
+	ctx := context.Background()
+	cli := newTestClient(t)
+
+	ps, ok := cli.Signer("test-bucket").(uos.MultipartPartSigner)
+	if !ok {
+		t.Fatalf("alibaba Signer does not implement uos.MultipartPartSigner")
+	}
+
+	signed1, err := ps.SignUploadPart(ctx, uos.SignUploadPartRequest{
+		Key:        "uploads/video.mp4",
+		UploadID:   "oss-upload-1",
+		PartNumber: 1,
+		ExpiresIn:  10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("SignUploadPart(1): %v", err)
+	}
+	if signed1.Method != http.MethodPut {
+		t.Errorf("Method: got %q, want PUT", signed1.Method)
+	}
+	u1, err := url.Parse(signed1.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	q1 := u1.Query()
+	if q1.Get("uploadId") != "oss-upload-1" {
+		t.Errorf("uploadId: got %q, want oss-upload-1", q1.Get("uploadId"))
+	}
+	if q1.Get("partNumber") != "1" {
+		t.Errorf("partNumber: got %q, want 1", q1.Get("partNumber"))
+	}
+	if q1.Get("Signature") == "" {
+		t.Errorf("missing Signature; query=%q", u1.RawQuery)
+	}
+
+	signed2, err := ps.SignUploadPart(ctx, uos.SignUploadPartRequest{
+		Bucket:        "explicit-bucket",
+		Key:           "uploads/video.mp4",
+		UploadID:      "oss-upload-1",
+		PartNumber:    2,
+		ExpiresIn:     10 * time.Minute,
+		ContentType:   "application/octet-stream",
+		ContentLength: 1024,
+		ContentMD5:    "1B2M2Y8AsgTpgAmY7PhCfg==",
+	})
+	if err != nil {
+		t.Fatalf("SignUploadPart(2): %v", err)
+	}
+	u2, _ := url.Parse(signed2.URL)
+	if !strings.HasPrefix(u2.Host, "explicit-bucket.") {
+		t.Errorf("explicit bucket not honored; host=%q", u2.Host)
+	}
+	if u2.Query().Get("partNumber") != "2" {
+		t.Errorf("partNumber: got %q, want 2", u2.Query().Get("partNumber"))
+	}
+	if u2.Query().Get("Signature") == q1.Get("Signature") {
+		t.Errorf("signature did not change across distinct partNumber")
+	}
+	if got := signed2.Headers.Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("signed Content-Type: got %q, headers=%v", got, signed2.Headers)
+	}
+	if got := signed2.Headers.Get("Content-MD5"); got != "1B2M2Y8AsgTpgAmY7PhCfg==" {
+		t.Errorf("signed Content-MD5: got %q, headers=%v", got, signed2.Headers)
+	}
+	if got := signed2.Headers.Get("Content-Length"); got != "" {
+		t.Errorf("unexpected Content-Length in v1 signed headers (OSS v1 does not sign Content-Length): got %q", got)
+	}
+
+	// Verify V4 signature mode also signs uploadId/partNumber and reports signed headers.
+	v4Cli, err := factoryImpl{}.Open(ctx, uos.Config{
+		Provider: providerID,
+		Region:   "cn-hangzhou",
+		CredentialProvider: credential.NewStatic(credential.Credential{
+			Scheme: credential.AuthHMAC,
+			Opaque: &credential.EnvHMACCredential{
+				AccessKeyID:     "LTAITestAccessKeyID1234567890ABCD",
+				SecretAccessKey: secret,
+			},
+		}),
+		DriverConfig: &DriverConfig{
+			Extra: func(o *oss.Options) {
+				o.Signer = &signer.SignerV4{}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open v4: %v", err)
+	}
+	defer func() { _ = v4Cli.Close() }()
+	v4Signed, err := v4Cli.Signer("test-bucket").(uos.MultipartPartSigner).SignUploadPart(ctx, uos.SignUploadPartRequest{
+		Key:           "uploads/video.mp4",
+		UploadID:      "oss-upload-1",
+		PartNumber:    3,
+		ExpiresIn:     5 * time.Minute,
+		ContentType:   "application/octet-stream",
+		ContentLength: 512,
+		ContentMD5:    "1B2M2Y8AsgTpgAmY7PhCfg==",
+	})
+	if err != nil {
+		t.Fatalf("v4 SignUploadPart: %v", err)
+	}
+	v4U, _ := url.Parse(v4Signed.URL)
+	if v4U.Query().Get("x-oss-signature-version") != "OSS4-HMAC-SHA256" {
+		t.Errorf("v4 x-oss-signature-version: got %q", v4U.Query().Get("x-oss-signature-version"))
+	}
+	if v4U.Query().Get("uploadId") != "oss-upload-1" || v4U.Query().Get("partNumber") != "3" {
+		t.Errorf("v4 query missing uploadId/partNumber: %q", v4U.RawQuery)
+	}
+	if got := v4Signed.Headers.Get("Content-Type"); got != "application/octet-stream" {
+		t.Errorf("v4 signed Content-Type: got %q", got)
+	}
+	if got := v4Signed.Headers.Get("Content-MD5"); got != "1B2M2Y8AsgTpgAmY7PhCfg==" {
+		t.Errorf("v4 signed Content-MD5: got %q", got)
+	}
+
+	cases := []struct {
+		name   string
+		bucket string
+		req    uos.SignUploadPartRequest
+	}{
+		{"empty_bucket", "", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: 1, ExpiresIn: time.Minute}},
+		{"empty_key", "b", uos.SignUploadPartRequest{UploadID: "u", PartNumber: 1, ExpiresIn: time.Minute}},
+		{"empty_upload_id", "b", uos.SignUploadPartRequest{Key: "k", PartNumber: 1, ExpiresIn: time.Minute}},
+		{"part_zero", "b", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: 0, ExpiresIn: time.Minute}},
+		{"part_negative", "b", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: -1, ExpiresIn: time.Minute}},
+		{"expires_zero", "b", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: 1, ExpiresIn: 0}},
+		{"expires_negative", "b", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: 1, ExpiresIn: -time.Second}},
+		{"content_length_negative", "b", uos.SignUploadPartRequest{Key: "k", UploadID: "u", PartNumber: 1, ExpiresIn: time.Minute, ContentLength: -1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ok := cli.Signer(tc.bucket).(uos.MultipartPartSigner)
+			if !ok {
+				t.Fatalf("alibaba Signer does not implement uos.MultipartPartSigner")
+			}
+			_, err := p.SignUploadPart(ctx, tc.req)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			var ue *uos.Error
+			if !errors.As(err, &ue) || ue.Code != uos.ErrInvalidArgument {
+				t.Fatalf("got %v, want *uos.Error{Code: ErrInvalidArgument}", err)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret access key")
+			}
+		})
+	}
 }

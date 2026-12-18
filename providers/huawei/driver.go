@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -799,6 +800,58 @@ func (s signerService) SignURL(ctx context.Context, req uos.SignURLRequest) (*uo
 	}, nil
 }
 
+// SignUploadPart issues a presigned HTTP PUT URL for uploading a single part
+// of an in-flight multipart upload via OBS CreateSignedUrl.
+//
+// uploadId and partNumber are passed in QueryParams; the OBS SDK includes both
+// in the canonicalised resource for v2/obs signatures and in the canonical
+// query string for v4 signatures.
+func (s signerService) SignUploadPart(ctx context.Context, req uos.SignUploadPartRequest) (*uos.SignedURL, error) {
+	_ = ctx // CreateSignedUrl performs no I/O.
+	const op = "SignUploadPart"
+	bucket, err := s3common.ValidateSignUploadPart(s.d.Provider(), s.defaultBucket, req)
+	if err != nil {
+		return nil, err
+	}
+	if s.d.client == nil {
+		return nil, &uos.Error{
+			Code: uos.ErrInvalidArgument, Provider: s.d.Provider(), Operation: op,
+			Bucket: bucket, Key: req.Key, Message: "client is closed",
+		}
+	}
+	headers := s3common.BuildUploadPartHeaders(req)
+	headersMap := make(map[string]string, len(headers))
+	for k, vs := range headers {
+		if len(vs) > 0 {
+			headersMap[k] = vs[0]
+		}
+	}
+	expiresIn := int(req.ExpiresIn / time.Second)
+	if expiresIn <= 0 {
+		expiresIn = 1
+	}
+	out, err := s.d.client.CreateSignedUrl(&obs.CreateSignedUrlInput{
+		Method:  obs.HttpMethodPut,
+		Bucket:  bucket,
+		Key:     req.Key,
+		Expires: expiresIn,
+		Headers: headersMap,
+		QueryParams: map[string]string{
+			"uploadId":   req.UploadID,
+			"partNumber": strconv.Itoa(req.PartNumber),
+		},
+	})
+	if err != nil {
+		return nil, mapError(s.d.Provider(), op, bucket, req.Key, err)
+	}
+	return &uos.SignedURL{
+		URL:       out.SignedUrl,
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(req.ExpiresIn).UTC(),
+		Headers:   out.ActualSignedRequestHeaders,
+	}, nil
+}
+
 // IssueDirectGrant always returns ErrUnsupported / CapDirectGrant
 // because S3-family providers (including OBS) issue write
 // authorisations as URLs (use SignURL with PUT). See
@@ -876,9 +929,10 @@ func translateObjectInfo(bucket, key string, meta *obs.GetObjectMetadataOutput) 
 // surface. Drift in pkg/uos.Client surfaces as a build failure here,
 // where the fix is unambiguous.
 var (
-	_ uos.Client           = (*driverImpl)(nil)
-	_ uos.BucketService    = bucketService{}
-	_ uos.ObjectService    = objectService{}
-	_ uos.MultipartService = multipartService{}
-	_ uos.Signer           = signerService{}
+	_ uos.Client              = (*driverImpl)(nil)
+	_ uos.BucketService       = bucketService{}
+	_ uos.ObjectService       = objectService{}
+	_ uos.MultipartService    = multipartService{}
+	_ uos.Signer              = signerService{}
+	_ uos.MultipartPartSigner = signerService{}
 )

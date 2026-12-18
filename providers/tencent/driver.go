@@ -917,6 +917,51 @@ func (s signerService) SignURL(ctx context.Context, req uos.SignURLRequest) (*uo
 	}, nil
 }
 
+// SignUploadPart issues a presigned HTTP PUT URL for uploading a single part
+// of an in-flight multipart upload via COS Object.GetPresignedURL2.
+//
+// uploadId and partNumber are passed in PresignedURLOptions.Query so both are
+// included in q-url-param-list and bound into the COS HMAC signature. Using
+// GetPresignedURL2 also signs x-cos-security-token automatically when STS
+// temporary credentials (SessionToken) are configured.
+func (s signerService) SignUploadPart(ctx context.Context, req uos.SignUploadPartRequest) (*uos.SignedURL, error) {
+	const op = "SignUploadPart"
+	bucket, err := s3common.ValidateSignUploadPart(s.d.Provider(), s.defaultBucket, req)
+	if err != nil {
+		return nil, err
+	}
+	bc, err := s.d.bucketClient(op, bucket)
+	if err != nil {
+		return nil, err
+	}
+	if s.d.client.GetCredential() == nil {
+		return nil, &uos.Error{
+			Code: uos.ErrUnauthenticated, Provider: s.d.Provider(), Operation: op,
+			Bucket: bucket, Key: req.Key, Message: "credential transport not initialised",
+		}
+	}
+	q := url.Values{
+		"uploadId":   []string{req.UploadID},
+		"partNumber": []string{strconv.Itoa(req.PartNumber)},
+	}
+	presOpt := &cos.PresignedURLOptions{Query: &q}
+	headers := s3common.BuildUploadPartHeaders(req)
+	if len(headers) > 0 {
+		hdr := headers.Clone()
+		presOpt.Header = &hdr
+	}
+	signed, err := bc.Object.GetPresignedURL2(ctx, http.MethodPut, req.Key, req.ExpiresIn, presOpt)
+	if err != nil {
+		return nil, mapError(s.d.Provider(), op, bucket, req.Key, err)
+	}
+	return &uos.SignedURL{
+		URL:       signed.String(),
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(req.ExpiresIn).UTC(),
+		Headers:   headers,
+	}, nil
+}
+
 // IssueDirectGrant always returns ErrUnsupported / CapDirectGrant
 // because S3-family providers (including COS) issue write
 // authorisations as URLs (use SignURL with PUT). See
@@ -1119,9 +1164,10 @@ func headerGet(resp *cos.Response, key string) string {
 // surface. Drift in pkg/uos.Client surfaces as a build failure here,
 // where the fix is unambiguous.
 var (
-	_ uos.Client           = (*driverImpl)(nil)
-	_ uos.BucketService    = bucketService{}
-	_ uos.ObjectService    = objectService{}
-	_ uos.MultipartService = multipartService{}
-	_ uos.Signer           = signerService{}
+	_ uos.Client              = (*driverImpl)(nil)
+	_ uos.BucketService       = bucketService{}
+	_ uos.ObjectService       = objectService{}
+	_ uos.MultipartService    = multipartService{}
+	_ uos.Signer              = signerService{}
+	_ uos.MultipartPartSigner = signerService{}
 )

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/slowfei/oss-client/pkg/uos"
 )
@@ -187,5 +189,106 @@ func TestLowerMetadataKeys(t *testing.T) {
 	_ = LowerMetadataKeys(src)
 	if _, ok := src["X-Foo"]; !ok {
 		t.Fatalf("LowerMetadataKeys mutated the source map")
+	}
+}
+
+func TestValidateSignUploadPart(t *testing.T) {
+	valid := uos.SignUploadPartRequest{
+		Bucket:     "bkt",
+		Key:        "dir/file.bin",
+		UploadID:   "up-123",
+		PartNumber: 1,
+		ExpiresIn:  15 * time.Minute,
+	}
+
+	gotBucket, err := ValidateSignUploadPart("aws", "fallback", valid)
+	if err != nil {
+		t.Fatalf("valid request failed: %v", err)
+	}
+	if gotBucket != "bkt" {
+		t.Fatalf("bucket: got %q, want %q", gotBucket, "bkt")
+	}
+
+	// Fallback to defaultBucket when req.Bucket is empty.
+	withFallback := valid
+	withFallback.Bucket = ""
+	gotBucket, err = ValidateSignUploadPart("aws", "fallback", withFallback)
+	if err != nil {
+		t.Fatalf("fallback request failed: %v", err)
+	}
+	if gotBucket != "fallback" {
+		t.Fatalf("fallback bucket: got %q, want %q", gotBucket, "fallback")
+	}
+
+	// Max part number boundary (10000) is valid.
+	maxPart := valid
+	maxPart.PartNumber = 10000
+	if _, err := ValidateSignUploadPart("aws", "", maxPart); err != nil {
+		t.Fatalf("partNumber=10000 failed: %v", err)
+	}
+
+	cases := []struct {
+		name          string
+		defaultBucket string
+		mutate        func(*uos.SignUploadPartRequest)
+	}{
+		{"empty_bucket", "", func(r *uos.SignUploadPartRequest) { r.Bucket = "" }},
+		{"empty_key", "bkt", func(r *uos.SignUploadPartRequest) { r.Key = "" }},
+		{"empty_upload_id", "bkt", func(r *uos.SignUploadPartRequest) { r.UploadID = "" }},
+		{"part_zero", "bkt", func(r *uos.SignUploadPartRequest) { r.PartNumber = 0 }},
+		{"part_negative", "bkt", func(r *uos.SignUploadPartRequest) { r.PartNumber = -3 }},
+		{"part_over_max", "bkt", func(r *uos.SignUploadPartRequest) { r.PartNumber = 10001 }},
+		{"expires_zero", "bkt", func(r *uos.SignUploadPartRequest) { r.ExpiresIn = 0 }},
+		{"expires_negative", "bkt", func(r *uos.SignUploadPartRequest) { r.ExpiresIn = -time.Second }},
+		{"content_length_negative", "bkt", func(r *uos.SignUploadPartRequest) { r.ContentLength = -1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := valid
+			tc.mutate(&req)
+			_, err := ValidateSignUploadPart("aws", tc.defaultBucket, req)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			var ue *uos.Error
+			if !errors.As(err, &ue) || ue.Code != uos.ErrInvalidArgument {
+				t.Fatalf("got %v, want *uos.Error{Code: ErrInvalidArgument}", err)
+			}
+		})
+	}
+}
+
+func TestBuildUploadPartHeaders(t *testing.T) {
+	if got := BuildUploadPartHeaders(uos.SignUploadPartRequest{}); got != nil {
+		t.Fatalf("empty request headers: got %v, want nil", got)
+	}
+
+	orig := http.Header{
+		"Content-Type":   []string{"text/plain"},
+		"Content-Length": []string{"10"},
+		"Content-MD5":    []string{"oldmd5=="},
+		"X-Custom":       []string{"v1"},
+	}
+	got := BuildUploadPartHeaders(uos.SignUploadPartRequest{
+		ContentType:   "application/octet-stream",
+		ContentLength: 5242880,
+		ContentMD5:    "newmd5==",
+		Headers:       orig,
+	})
+	if got.Get("Content-Type") != "application/octet-stream" {
+		t.Errorf("Content-Type: got %q", got.Get("Content-Type"))
+	}
+	if got.Get("Content-Length") != "5242880" {
+		t.Errorf("Content-Length: got %q", got.Get("Content-Length"))
+	}
+	if got.Get("Content-MD5") != "newmd5==" {
+		t.Errorf("Content-MD5: got %q", got.Get("Content-MD5"))
+	}
+	if got.Get("X-Custom") != "v1" {
+		t.Errorf("X-Custom: got %q", got.Get("X-Custom"))
+	}
+	// Original header map must not be mutated.
+	if orig.Get("Content-Type") != "text/plain" {
+		t.Fatalf("input Headers mutated")
 	}
 }

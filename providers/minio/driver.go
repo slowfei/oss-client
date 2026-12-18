@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -740,6 +741,40 @@ func (s signerService) SignURL(ctx context.Context, req uos.SignURLRequest) (*uo
 	}, nil
 }
 
+// SignUploadPart issues a presigned HTTP PUT URL for uploading a single part
+// of an in-flight multipart upload via minio-go Presign / PresignHeader.
+//
+// Both uploadId and partNumber are passed in reqParams so they are included
+// in the SigV4 canonical query string and signature. minio-go requires
+// ExpiresIn to be between 1 second and 7 days (604800 seconds).
+func (s signerService) SignUploadPart(ctx context.Context, req uos.SignUploadPartRequest) (*uos.SignedURL, error) {
+	const op = "SignUploadPart"
+	bucket, err := s3common.ValidateSignUploadPart(s.d.Provider(), s.defaultBucket, req)
+	if err != nil {
+		return nil, err
+	}
+	reqParams := url.Values{
+		"uploadId":   []string{req.UploadID},
+		"partNumber": []string{strconv.Itoa(req.PartNumber)},
+	}
+	headers := s3common.BuildUploadPartHeaders(req)
+	var signed *url.URL
+	if len(headers) == 0 {
+		signed, err = s.d.client.Presign(ctx, http.MethodPut, bucket, req.Key, req.ExpiresIn, reqParams)
+	} else {
+		signed, err = s.d.client.PresignHeader(ctx, http.MethodPut, bucket, req.Key, req.ExpiresIn, reqParams, headers)
+	}
+	if err != nil {
+		return nil, mapError(s.d.Provider(), op, bucket, req.Key, err)
+	}
+	return &uos.SignedURL{
+		URL:       signed.String(),
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(req.ExpiresIn).UTC(),
+		Headers:   headers,
+	}, nil
+}
+
 // IssueDirectGrant always returns ErrUnsupported / CapDirectGrant
 // because S3-family providers issue write authorisations as URLs (use
 // SignURL with PUT). See docs/provider_matrix.md footnote 5.
@@ -826,9 +861,10 @@ func orDefault(s, fallback string) string {
 // Drift in pkg/uos.Client surfaces as a build failure here, where the
 // fix is unambiguous, rather than as a confusing factory.go error.
 var (
-	_ uos.Client           = (*driverImpl)(nil)
-	_ uos.BucketService    = (*bucketService)(nil)
-	_ uos.ObjectService    = (*objectService)(nil)
-	_ uos.MultipartService = (*multipartService)(nil)
-	_ uos.Signer           = (*signerService)(nil)
+	_ uos.Client              = (*driverImpl)(nil)
+	_ uos.BucketService       = (*bucketService)(nil)
+	_ uos.ObjectService       = (*objectService)(nil)
+	_ uos.MultipartService    = (*multipartService)(nil)
+	_ uos.Signer              = (*signerService)(nil)
+	_ uos.MultipartPartSigner = signerService{}
 )
